@@ -134,9 +134,12 @@ public class MainActivity extends Activity {
         sysToggle.setText("Show system apps");
         sysToggle.setTextColor(Color.parseColor("#CFD8DC"));
         sysToggle.setPadding(0, dp(6), 0, dp(6));
-        sysToggle.setOnCheckedChangeListener((buttonView, isChecked) -> {
-            showSystem = isChecked;
-            applyFilter();
+        sysToggle.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(android.widget.CompoundButton buttonView, boolean isChecked) {
+                showSystem = isChecked;
+                applyFilter();
+            }
         });
         root.addView(sysToggle);
 
@@ -149,43 +152,52 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         root.addView(listView, lp);
 
-        listView.setOnItemClickListener((parent, view, position, id) -> {
-            AppEntry entry = filteredApps.get(position);
-            toggleEntry(entry);
+        listView.setOnItemClickListener(new android.widget.AdapterView.OnItemClickListener() {
+            @Override
+            public void onItemClick(android.widget.AdapterView<?> parent, View view, int position, long id) {
+                AppEntry entry = filteredApps.get(position);
+                toggleEntry(entry);
+            }
         });
 
         return root;
     }
 
     private void loadAppsAsync() {
-        new Thread(() -> {
-            PackageManager pm = getPackageManager();
-            List<ApplicationInfo> apps = pm.getInstalledApplications(PackageManager.GET_META_DATA);
-            List<AppEntry> loaded = new ArrayList<>(apps.size());
-            String myPkg = getPackageName();
-            for (ApplicationInfo ai : apps) {
-                if (myPkg.equals(ai.packageName)) continue;
-                AppEntry e = new AppEntry();
-                e.packageName = ai.packageName;
-                CharSequence lbl = pm.getApplicationLabel(ai);
-                e.label = lbl != null ? lbl.toString() : ai.packageName;
-                e.icon = pm.getApplicationIcon(ai);
-                e.isSystem = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
-                e.selected = selectedPackages.contains(ai.packageName);
-                loaded.add(e);
-            }
-            Collections.sort(loaded, new Comparator<AppEntry>() {
-                @Override
-                public int compare(AppEntry a, AppEntry b) {
-                    if (a.selected != b.selected) return a.selected ? -1 : 1;
-                    return a.label.compareToIgnoreCase(b.label);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                PackageManager pm = getPackageManager();
+                List<ApplicationInfo> apps = pm.getInstalledApplications(PackageManager.GET_META_DATA);
+                final List<AppEntry> loaded = new ArrayList<>(apps.size());
+                String myPkg = getPackageName();
+                for (ApplicationInfo ai : apps) {
+                    if (myPkg.equals(ai.packageName)) continue;
+                    AppEntry e = new AppEntry();
+                    e.packageName = ai.packageName;
+                    CharSequence lbl = pm.getApplicationLabel(ai);
+                    e.label = lbl != null ? lbl.toString() : ai.packageName;
+                    e.icon = pm.getApplicationIcon(ai);
+                    e.isSystem = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+                    e.selected = selectedPackages.contains(ai.packageName);
+                    loaded.add(e);
                 }
-            });
-            runOnUiThread(() -> {
-                allApps.clear();
-                allApps.addAll(loaded);
-                applyFilter();
-            });
+                Collections.sort(loaded, new Comparator<AppEntry>() {
+                    @Override
+                    public int compare(AppEntry a, AppEntry b) {
+                        if (a.selected != b.selected) return a.selected ? -1 : 1;
+                        return a.label.compareToIgnoreCase(b.label);
+                    }
+                });
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        allApps.clear();
+                        allApps.addAll(loaded);
+                        applyFilter();
+                    }
+                });
+            }
         }).start();
     }
 
