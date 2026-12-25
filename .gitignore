@@ -1,0 +1,4 @@
+build/
+dist/
+libs/*.jar
+.DS_Store
