@@ -1,32 +1,47 @@
 package com.afarhandanu.appretentionos4;
 
-import android.app.job.JobParameters;
 import android.content.Context;
+import android.util.ArrayMap;
 
 import java.lang.reflect.Method;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XC_MethodReplacement;
+import de.robv.android.xposed.XSharedPreferences;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
 
 /**
- * AppRetentionOS4 — LSPosed anti-kill & AOSP cached-app freezer disabler
- * tailored for HyperOS 4 (OS4.0) / Android 17 (SDK 37).
+ * AppRetentionOS4 v1.1 — Per-app whitelist anti-kill & AOSP cached-app freezer
+ * disabler for HyperOS 4 (OS4.0) / Android 17 (SDK 37).
  *
- * Every target class and method signature below was verified against the
- * device's pulled services.jar, framework.jar, miui-services.jar,
- * miui-framework.jar, and PowerKeeper.apk. All hooks use if-exists lookup
- * and catch Throwable so any future ROM change degrades to a log line
- * instead of a system_server crash/bootloop.
+ * Hooks system_server ("android") and PowerKeeper ("com.miui.powerkeeper"),
+ * but ONLY blocks freeze/kill/compaction for packages selected in the
+ * AppRetentionOS4 UI (via LSPosed XSharedPreferences). All unselected apps
+ * are bypassed completely.
  */
 public class MainHook implements IXposedHookLoadPackage {
 
     private static final String TAG = "[AppRetentionOS4] ";
+    private static final String MODULE_PKG = "com.afarhandanu.appretentionos4";
+    private static final String PREFS_NAME = "whitelist";
+    private static final String KEY_PACKAGES = "packages";
+    private static final long RELOAD_TTL_MS = 2000L;
+
+    private static XSharedPreferences xPrefs;
+    private static volatile long lastReloadMs = 0L;
+    private static volatile Set<String> cachedWhitelist = Collections.emptySet();
+
+    // Runtime map of UIDs belonging to whitelisted packages (populated as hooks see them)
+    private static final Set<Integer> protectedUids = ConcurrentHashMap.newKeySet();
 
     private static int okCount = 0;
     private static int skipCount = 0;
@@ -36,242 +51,409 @@ public class MainHook implements IXposedHookLoadPackage {
         if ("android".equals(lpparam.packageName)) {
             okCount = 0;
             skipCount = 0;
-            log("Initializing system_server hooks (SDK " + android.os.Build.VERSION.SDK_INT + ")");
+            initPrefs();
+            log("Initializing per-app system_server hooks (SDK " + android.os.Build.VERSION.SDK_INT + ")");
             hookAosp(lpparam.classLoader);
             hookHyperOS(lpparam.classLoader);
-            log("system_server done: hooked=" + okCount + ", skipped=" + skipCount);
+            log("system_server done: hooked=" + okCount + ", skipped=" + skipCount
+                    + ", initial whitelist=" + cachedWhitelist.size());
         } else if ("com.miui.powerkeeper".equals(lpparam.packageName)) {
             okCount = 0;
             skipCount = 0;
-            log("Initializing PowerKeeper hooks");
+            initPrefs();
+            log("Initializing per-app PowerKeeper hooks");
             hookPowerKeeper(lpparam.classLoader);
-            log("PowerKeeper done: hooked=" + okCount + ", skipped=" + skipCount);
+            log("PowerKeeper done: hooked=" + okCount + ", skipped=" + skipCount
+                    + ", initial whitelist=" + cachedWhitelist.size());
         }
     }
 
+    private void initPrefs() {
+        try {
+            xPrefs = new XSharedPreferences(MODULE_PKG, PREFS_NAME);
+            xPrefs.makeWorldReadable();
+            reloadWhitelistIfNeeded(true);
+        } catch (Throwable t) {
+            log("WARN: XSharedPreferences init failed: " + t.getMessage());
+        }
+    }
+
+    private Set<String> getWhitelist() {
+        reloadWhitelistIfNeeded(false);
+        return cachedWhitelist;
+    }
+
+    private void reloadWhitelistIfNeeded(boolean force) {
+        if (xPrefs == null) return;
+        long now = System.currentTimeMillis();
+        if (!force && (now - lastReloadMs) < RELOAD_TTL_MS) return;
+        lastReloadMs = now;
+        try {
+            xPrefs.reload();
+            Set<String> raw = xPrefs.getStringSet(KEY_PACKAGES, null);
+            if (raw == null || raw.isEmpty()) {
+                if (!cachedWhitelist.isEmpty()) {
+                    cachedWhitelist = Collections.emptySet();
+                    protectedUids.clear();
+                    log("Whitelist cleared (bypassing all apps)");
+                }
+            } else {
+                Set<String> copy = new HashSet<>(raw);
+                if (!copy.equals(cachedWhitelist)) {
+                    cachedWhitelist = Collections.unmodifiableSet(copy);
+                    protectedUids.clear();
+                    log("Whitelist updated: " + cachedWhitelist);
+                }
+            }
+        } catch (Throwable t) {
+            log("WARN: XSharedPreferences reload failed: " + t.getMessage());
+        }
+    }
+
+    private boolean isProtectedPkg(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        int colon = pkg.indexOf(':');
+        if (colon > 0) pkg = pkg.substring(0, colon);
+        return getWhitelist().contains(pkg);
+    }
+
+    private boolean isProtectedObj(Object obj) {
+        if (obj == null) return false;
+        if (getWhitelist().isEmpty()) return false;
+
+        if (obj instanceof String) {
+            return isProtectedPkg((String) obj);
+        }
+
+        // 1. Direct getPackageName() (ProcessRecordInternal, IRunningProcess, etc.)
+        try {
+            Object pkgObj = XposedHelpers.callMethod(obj, "getPackageName");
+            if (pkgObj instanceof String && isProtectedPkg((String) pkgObj)) {
+                recordUidIfPresent(obj);
+                return true;
+            }
+        } catch (Throwable ignored) {}
+
+        // 2. getProcessPackageNames() (ProcessRecordInternal multi-pkg)
+        try {
+            Object arr = XposedHelpers.callMethod(obj, "getProcessPackageNames");
+            if (arr instanceof String[]) {
+                for (String p : (String[]) arr) {
+                    if (isProtectedPkg(p)) {
+                        recordUidIfPresent(obj);
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        // 3. info.packageName (ApplicationInfo)
+        try {
+            Object info = XposedHelpers.getObjectField(obj, "info");
+            if (info != null) {
+                Object p = XposedHelpers.getObjectField(info, "packageName");
+                if (p instanceof String && isProtectedPkg((String) p)) {
+                    recordUidIfPresent(obj);
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        // 4. processName field fallback
+        try {
+            Object pn = XposedHelpers.getObjectField(obj, "processName");
+            if (pn instanceof String && isProtectedPkg((String) pn)) {
+                recordUidIfPresent(obj);
+                return true;
+            }
+        } catch (Throwable ignored) {}
+
+        // 5. UidRecord — iterate its ProcessRecords
+        try {
+            Object num = XposedHelpers.callMethod(obj, "getNumOfProcs");
+            if (num instanceof Integer) {
+                int count = (Integer) num;
+                for (int i = 0; i < count; i++) {
+                    Object pr = XposedHelpers.callMethod(obj, "getProcessRecordByIndex", i);
+                    if (pr != null && isProtectedObj(pr)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        // 6. miui.process.ProcessConfig
+        try {
+            Object kp = XposedHelpers.callMethod(obj, "getKillingPackage");
+            if (kp instanceof String && isProtectedPkg((String) kp)) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Object maps = XposedHelpers.callMethod(obj, "getKillingPackageMaps");
+            if (maps instanceof Map) {
+                for (Object val : ((Map<?, ?>) maps).values()) {
+                    if (val instanceof List) {
+                        for (Object item : (List<?>) val) {
+                            if (item instanceof String && isProtectedPkg((String) item)) {
+                                return true;
+                            }
+                        }
+                    } else if (val instanceof String && isProtectedPkg((String) val)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        return false;
+    }
+
+    private void recordUidIfPresent(Object obj) {
+        try {
+            Object uid = XposedHelpers.getObjectField(obj, "uid");
+            if (uid instanceof Integer && (Integer) uid >= 10000) {
+                protectedUids.add((Integer) uid);
+                return;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Object uid = XposedHelpers.callMethod(obj, "getUid");
+            if (uid instanceof Integer && (Integer) uid >= 10000) {
+                protectedUids.add((Integer) uid);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private boolean isProtectedUid(int uid) {
+        return uid >= 10000 && !getWhitelist().isEmpty() && protectedUids.contains(uid);
+    }
+
     // -------------------------------------------------------------------------
-    // AOSP hooks (services.jar)
+    // Per-app AOSP hooks (services.jar)
+    // Unselected apps bypass completely.
     // -------------------------------------------------------------------------
     private void hookAosp(ClassLoader cl) {
-        // 1. CachedAppOptimizer — AOSP cached_apps_freezer + compaction
+        // 1. CachedAppOptimizer — block freeze/compaction only for whitelisted apps
         final String cao = "com.android.server.am.CachedAppOptimizer";
-        replaceReturn(cl, cao, "useFreezer", false);
-        replaceReturn(cl, cao, "enableFreezer", false, boolean.class);
-        replaceReturn(cl, cao, "useCompaction", false);
-        hookVoidSafe(cl, cao, "updateUseFreezer", new XC_MethodReplacement() {
+        blockVoidForArg(cl, cao, "freezeAppAsyncLSP", 0, "com.android.server.am.ProcessRecord", long.class);
+        blockVoidForArg(cl, cao, "freezeAppAsyncLSP", 0, "com.android.server.am.ProcessRecord");
+        blockVoidForArg(cl, cao, "freezeAppAsyncImmediateLSP", 0, "com.android.server.am.ProcessRecord");
+        blockVoidForArg(cl, cao, "freezeAppAsyncAtEarliestLSP", 0, "com.android.server.am.ProcessRecord");
+        blockVoidForArg(cl, cao, "freezeAppAsyncInternalLSP", 0, "com.android.server.am.ProcessRecord", long.class, boolean.class);
+        blockVoidForArg(cl, cao, "forceFreezeAppAsyncLSP", 0, "com.android.server.am.ProcessRecord");
+        blockReturnForArg(cl, cao, "compactApp", 0, false,
+                "com.android.server.am.ProcessRecord",
+                "com.android.server.am.CachedAppOptimizer$CompactProfile",
+                "com.android.server.am.CachedAppOptimizer$CompactSource",
+                boolean.class);
+        // killFrozenProcess(int pid, String reason, int uid, int ...)
+        hookSafe(cl, cao, "killFrozenProcess", new XC_MethodHook() {
             @Override
-            protected Object replaceHookedMethod(MethodHookParam param) {
-                setFieldIfExists(param.thisObject, "mUseFreezer", false);
-                return null;
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (param.args.length >= 3 && param.args[2] instanceof Integer) {
+                    int uid = (Integer) param.args[2];
+                    if (isProtectedUid(uid)) {
+                        log("BLOCK CachedAppOptimizer#killFrozenProcess uid=" + uid);
+                        param.setResult(null);
+                    }
+                }
             }
-        });
-        replaceVoid(cl, cao, "freezeAppAsyncLSP", "com.android.server.am.ProcessRecord", long.class);
-        replaceVoid(cl, cao, "freezeAppAsyncLSP", "com.android.server.am.ProcessRecord");
-        replaceVoid(cl, cao, "freezeAppAsyncImmediateLSP", "com.android.server.am.ProcessRecord");
-        replaceVoid(cl, cao, "freezeAppAsyncAtEarliestLSP", "com.android.server.am.ProcessRecord");
-        replaceVoid(cl, cao, "freezeAppAsyncInternalLSP", "com.android.server.am.ProcessRecord", long.class, boolean.class);
-        replaceVoid(cl, cao, "forceFreezeAppAsyncLSP", "com.android.server.am.ProcessRecord");
-        replaceVoid(cl, cao, "killFrozenProcess", int.class, String.class, int.class, int.class);
+        }, int.class, String.class, int.class, int.class);
 
         // 2. ActivityManagerService
         final String ams = "com.android.server.am.ActivityManagerService";
-        replaceReturn(cl, ams, "isAppFreezerEnabled", false);
-        replaceReturn(cl, ams, "enableAppFreezer", false, boolean.class);
-        replaceReturn(cl, ams, "checkExcessivePowerUsageLPr", false,
+        blockReturnForArg(cl, ams, "checkExcessivePowerUsageLPr", 6, false,
                 long.class, boolean.class, long.class, String.class, String.class, int.class,
                 "com.android.server.am.ProcessRecord");
-        replaceVoid(cl, ams, "killProcessesWhenImperceptible", int[].class, String.class);
-        replaceVoid(cl, ams, "killAllBackgroundProcesses");
-        replaceVoid(cl, ams, "killAllBackgroundProcessesExcept", int.class, int.class);
+        blockVoidForArg(cl, ams, "killBackgroundProcesses", 0, String.class, int.class);
+        blockVoidForArg(cl, ams, "killBackgroundProcesses", 0, String.class, int.class, String.class);
 
         // 3. ProcessList
         final String pl = "com.android.server.am.ProcessList";
-        hookBefore(cl, pl, "freezePackageCgroup", new XC_MethodHook() {
+        hookSafe(cl, pl, "freezePackageCgroup", new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
-                if (param.args.length >= 2 && Boolean.TRUE.equals(param.args[1])) {
-                    param.setResult(false);
+                if (param.args.length >= 2 && Boolean.TRUE.equals(param.args[1]) && param.args[0] instanceof Integer) {
+                    int uid = (Integer) param.args[0];
+                    if (isProtectedUid(uid)) {
+                        log("BLOCK ProcessList#freezePackageCgroup uid=" + uid);
+                        param.setResult(false);
+                    }
                 }
             }
         }, int.class, boolean.class);
-        replaceReturn(cl, pl, "killAppIfBgRestrictedAndCachedIdleLocked", 0L,
+        blockReturnForArg(cl, pl, "killAppIfBgRestrictedAndCachedIdleLocked", 0, 0L,
                 "com.android.server.am.psc.ProcessRecordInternal", long.class);
-        replaceVoid(cl, pl, "killAppIfBgRestrictedAndCachedIdleLocked",
+        blockVoidForArg(cl, pl, "killAppIfBgRestrictedAndCachedIdleLocked", 0,
                 "com.android.server.am.UidRecord");
-        replaceVoid(cl, pl, "killProcessesWhenImperceptible", int[].class, String.class, int.class);
 
-        // 4. OomAdjuster (moved to com.android.server.am.psc.* in Android 17)
+        // 4. OomAdjuster (Android 17 package: com.android.server.am.psc.*)
         final String oa = "com.android.server.am.psc.OomAdjuster";
-        replaceReturn(cl, oa, "shouldKillExcessiveProcesses", false, long.class);
-        replaceReturn(cl, oa, "getFreezePolicy", false,
+        blockReturnForArg(cl, oa, "getFreezePolicy", 0, false,
                 "com.android.server.am.psc.ProcessRecordInternal");
-        replaceVoid(cl, oa, "updateAppFreezeStateLSP",
+        blockVoidForArg(cl, oa, "updateAppFreezeStateLSP", 0,
                 "com.android.server.am.psc.ProcessRecordInternal",
                 int.class, boolean.class, int.class, int.class);
-
-        // 5. PhantomProcessList
-        replaceVoid(cl, "com.android.server.am.PhantomProcessList", "trimPhantomProcessesIfNecessary");
-
-        // 6. ActivityManagerConstants
-        final String amc = "com.android.server.am.ActivityManagerConstants";
-        replaceReturn(cl, amc, "allowTrim", false);
-        replaceReturn(cl, amc, "computeTrimCachedApps", 0, int.class, int.class);
-        replaceReturn(cl, amc, "computeTrimEmptyApps", 0, int.class);
-        hookAfter(cl, amc, "getOverrideMaxCachedProcesses", new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                Object res = param.getResult();
-                int current = (res instanceof Integer) ? (Integer) res : 0;
-                if (current < 128) {
-                    param.setResult(128);
-                }
-            }
-        });
-
-        // 7. RecentTasks
-        replaceVoid(cl, "com.android.server.wm.RecentTasks", "trimInactiveRecentTasks");
     }
 
     // -------------------------------------------------------------------------
-    // HyperOS 4 hooks (miui-services.jar / miui-framework.jar)
+    // Per-app HyperOS 4 hooks (miui-services.jar)
+    // Unselected apps bypass completely.
     // -------------------------------------------------------------------------
     private void hookHyperOS(ClassLoader cl) {
-        // 8. PressureStateSettings (PROCESS_CLEANER_ENABLED is non-final in OS4)
-        setStaticFieldIfExists(cl, "android.os.spc.PressureStateSettings", "PROCESS_CLEANER_ENABLED", false);
-
-        // 9. MemoryFreezeStubImpl
+        // 5. MemoryFreezeStubImpl — report whitelisted apps natively as Xiaomi MFZ whitelist
         final String mfz = "com.android.server.am.MemoryFreezeStubImpl";
-        replaceReturn(cl, mfz, "isEnable", false);
-        replaceVoid(cl, mfz, "checkAndKill");
-        replaceVoid(cl, mfz, "checkAndReclaim", int.class);
-        replaceVoid(cl, mfz, "checkAndWriteBack");
-        replaceVoid(cl, mfz, "checkUnused");
+        hookSafe(cl, mfz, "isMemoryFreezeWhiteList", new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (param.args.length >= 1 && isProtectedObj(param.args[0])) {
+                    param.setResult(true);
+                }
+            }
+        }, String.class);
 
-        // 10. ProcessMemoryCleaner
+        // 6. ProcessMemoryCleaner
         final String pmc = "com.android.server.am.ProcessMemoryCleaner";
-        replaceReturn(cl, pmc, "scanProcessAndCleanUpMemory", false, long.class);
-        replaceReturn(cl, pmc, "cleanUpMemory", false, List.class, long.class);
-        replaceVoid(cl, pmc, "killProcessByMinAdj", int.class, String.class, List.class);
-        replaceVoid(cl, pmc, "killAppExceedingHeapThreshold", int.class);
-        replaceReturn(cl, pmc, "killPackage", 0L,
+        blockReturnForArg(cl, pmc, "killPackage", 0, 0L,
                 "com.miui.server.smartpower.IAppState$IRunningProcess", int.class, String.class);
-        replaceReturn(cl, pmc, "killPackage", 0L,
+        blockReturnForArg(cl, pmc, "killPackage", 0, 0L,
                 "com.miui.server.smartpower.IAppState$IRunningProcess", String.class);
-        replaceReturn(cl, pmc, "killProcess", 0L,
+        blockReturnForArg(cl, pmc, "killProcess", 0, 0L,
                 "com.miui.server.smartpower.IAppState$IRunningProcess", int.class, String.class);
-        replaceReturn(cl, pmc, "killProcess", 0L,
+        blockReturnForArg(cl, pmc, "killProcess", 0, 0L,
                 "com.miui.server.smartpower.IAppState$IRunningProcess", String.class);
-        replaceReturn(cl, pmc, "checkAndKillCachedCTSProcess", false,
+        blockReturnForArg(cl, pmc, "checkAndKillCachedCTSProcess", 0, false,
                 "com.miui.server.smartpower.IAppState$IRunningProcess");
+        blockVoidForArg(cl, pmc, "compactBackgroundProcess", 0,
+                "com.miui.server.smartpower.IAppState$IRunningProcess", boolean.class);
+        blockVoidForArg(cl, pmc, "compactBackgroundProcess", 1, int.class, String.class);
 
-        // 11. ProcessPowerCleaner
+        // 7. ProcessPowerCleaner
         final String ppc = "com.android.server.am.ProcessPowerCleaner";
-        replaceVoid(cl, ppc, "handleAutoLockOff");
-        replaceVoid(cl, ppc, "handleKillAll", "miui.process.ProcessConfig", boolean.class);
-        replaceReturn(cl, ppc, "handleKillApp", false, "miui.process.ProcessConfig");
-        replaceReturn(cl, ppc, "powerKillProcess", false, "miui.process.ProcessConfig");
-        replaceVoid(cl, ppc, "powerFrozenAll");
-        replaceVoid(cl, ppc, "handleThermalKillProc", "miui.process.ProcessConfig");
-        replaceVoid(cl, ppc, "cleanAllSubProcess");
-        replaceVoid(cl, ppc, "killActiveProcess", float.class, int.class, List.class);
+        blockReturnForArg(cl, ppc, "handleKillApp", 0, false, "miui.process.ProcessConfig");
+        blockReturnForArg(cl, ppc, "powerKillProcess", 0, false, "miui.process.ProcessConfig");
+        blockVoidForArg(cl, ppc, "handleThermalKillProc", 0, "miui.process.ProcessConfig");
+        hookProcessConfigFilter(cl, ppc, "handleKillAll", "miui.process.ProcessConfig", boolean.class);
 
-        // 12. ProcessKillerIdler
-        final String pki = "com.android.server.am.ProcessKillerIdler";
-        replaceReturn(cl, pki, "onStartJob", false, JobParameters.class);
-        replaceVoid(cl, pki, "schedule", Context.class);
-
-        // 13. SystemPressureController
+        // 8. SystemPressureController
         final String spc = "com.android.server.am.SystemPressureController";
-        replaceVoid(cl, spc, "cleanUpMemory", long.class);
-        replaceReturn(cl, spc, "kill", false, "miui.process.ProcessConfig");
-        replaceReturn(cl, spc, "powerKillProcess", false, "miui.process.ProcessConfig");
-        replaceReturn(cl, spc, "sceneKillProcess", false, "miui.process.ProcessConfig");
-        replaceReturn(cl, spc, "killPackage", 0L,
+        blockReturnForArg(cl, spc, "kill", 0, false, "miui.process.ProcessConfig");
+        blockReturnForArg(cl, spc, "powerKillProcess", 0, false, "miui.process.ProcessConfig");
+        blockReturnForArg(cl, spc, "sceneKillProcess", 0, false, "miui.process.ProcessConfig");
+        blockReturnForArg(cl, spc, "killPackage", 0, 0L,
                 "com.android.server.am.ProcessRecord", int.class, String.class);
-        replaceReturn(cl, spc, "killPackage", 0L,
+        blockReturnForArg(cl, spc, "killPackage", 0, 0L,
                 "com.android.server.am.ProcessRecord", String.class);
-        replaceReturn(cl, spc, "killProcess", 0L,
+        blockReturnForArg(cl, spc, "killProcess", 0, 0L,
                 "com.android.server.am.ProcessRecord", int.class, String.class);
-        replaceReturn(cl, spc, "killProcess", 0L,
+        blockReturnForArg(cl, spc, "killProcess", 0, 0L,
                 "com.android.server.am.ProcessRecord", String.class);
-        replaceVoid(cl, spc, "triggerProcessClean");
-        replaceVoid(cl, spc, "cleanAllSubProcess");
+        blockVoidForArg(cl, spc, "compactBackgroundProcess", 0,
+                "com.miui.server.smartpower.IAppState$IRunningProcess", boolean.class);
+        blockVoidForArg(cl, spc, "compactBackgroundProcess", 1, int.class, String.class);
+        blockVoidForArg(cl, spc, "performCompaction", 0, String.class, int.class);
 
-        // 14. MemoryStandardProcessControl
+        // 9. MemoryStandardProcessControl — filter out whitelisted apps from kill Set
         final String mspc = "com.android.server.am.MemoryStandardProcessControl";
-        replaceReturn(cl, mspc, "isEnable", false);
-        replaceVoid(cl, mspc, "callKillProcess", boolean.class);
-        replaceVoid(cl, mspc, "killProcess", boolean.class);
-        replaceVoid(cl, mspc, "doClean", Set.class, boolean.class);
-        replaceVoid(cl, mspc, "periodicMemoryDetection");
-        replaceVoid(cl, mspc, "callPeriodicDetection");
-        replaceVoid(cl, mspc, "handleMemPressure", int.class);
+        hookSafe(cl, mspc, "doClean", new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (getWhitelist().isEmpty() || param.args.length < 1 || !(param.args[0] instanceof Set)) return;
+                Set<?> set = (Set<?>) param.args[0];
+                try {
+                    Iterator<?> it = set.iterator();
+                    while (it.hasNext()) {
+                        Object item = it.next();
+                        if (isProtectedObj(item)) {
+                            it.remove();
+                            log("BLOCK MemoryStandardProcessControl#doClean removed protected entry");
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }, Set.class, boolean.class);
 
-        // 15. MiuiMemoryService
-        final String mms = "com.android.server.am.MiuiMemoryService";
-        replaceVoid(cl, mms, "triggerProcessClean");
-        replaceVoid(cl, mms, "triggerElevatedProcessClean");
-        replaceVoid(cl, mms, "triggerCriticalProcessClean");
-        replaceVoid(cl, mms, "triggerUMMSReclaimRequest");
-        replaceVoid(cl, mms, "handleReclaimTrigger", int.class, int.class);
-
-        // 16. MiuiMemReclaimer
+        // 10. MiuiMemReclaimer — skip compaction only for protected processes
         final String mmr = "com.android.server.am.MiuiMemReclaimer";
-        replaceVoid(cl, mmr, "performCompaction", String.class, int.class);
-        replaceVoid(cl, mmr, "performCompactionNew", String.class, int.class);
-        replaceVoid(cl, mmr, "performCompactionLegacy", String.class, int.class);
-        replaceVoid(cl, mmr, "performCompactProcesses", int.class);
-        replaceVoid(cl, mmr, "runGlobalCompaction", int.class);
-        replaceVoid(cl, mmr, "runProcsCompaction", int.class);
+        blockVoidForArg(cl, mmr, "performCompactProcess", 0,
+                "com.miui.server.smartpower.IAppState$IRunningProcess", int.class);
+        blockVoidForArg(cl, mmr, "runProcCompaction", 0,
+                "com.miui.server.smartpower.IAppState$IRunningProcess", int.class);
+        blockReturnForArg(cl, mmr, "isCompactNeeded", 0, false,
+                "com.miui.server.smartpower.IAppState$IRunningProcess", int.class);
 
-        // 17. GameMemoryReclaimer & GameMemoryCleanerDeprecated
-        replaceVoid(cl, "com.android.server.am.GameMemoryReclaimer", "reclaimBackground", long.class);
-        replaceVoid(cl, "com.miui.server.migard.memory.GameMemoryCleanerDeprecated", "killBackgroundApps");
-
-        // 18. PreloadAppControllerImpl
-        final String pac = "com.android.server.am.PreloadAppControllerImpl";
-        replaceReturn(cl, pac, "killPreloadApp", 0, String.class);
-        replaceVoid(cl, pac, "preloadAppEnqueue", String.class, boolean.class, "miui.process.LifecycleConfig");
-
-        // 19. SmartCpuPolicyManager
-        final String scpm = "com.miui.server.smartpower.SmartCpuPolicyManager";
-        replaceVoid(cl, scpm, "handleLimitCpuException", int.class);
-        replaceReturn(cl, scpm, "isEnableCpuLimit", false);
-
-        // 20. SystemServerImpl & ExtendMImpl
-        replaceVoid(cl, "com.android.server.SystemServerImpl", "addMiuiPeriodicCleanerService",
-                "com.android.server.wm.ActivityTaskManagerService");
-        replaceVoid(cl, "com.android.server.ExtendMImpl", "SetMfzEnable");
-        replaceReturn(cl, "com.android.server.ExtendMImpl", "reportLowMemPressureLimit", false, int.class);
+        // 11. PreloadAppControllerImpl
+        blockReturnForArg(cl, "com.android.server.am.PreloadAppControllerImpl", "killPreloadApp", 0, 0, String.class);
     }
 
     // -------------------------------------------------------------------------
-    // PowerKeeper hooks (com.miui.powerkeeper)
+    // Per-app PowerKeeper hook (com.miui.powerkeeper)
     // -------------------------------------------------------------------------
     private void hookPowerKeeper(ClassLoader cl) {
-        replaceReturn(cl, "miui.process.ProcessManager", "kill", false, "miui.process.ProcessConfig");
+        blockReturnForArg(cl, "miui.process.ProcessManager", "kill", 0, false, "miui.process.ProcessConfig");
     }
 
     // -------------------------------------------------------------------------
     // Safe if-exists hook helpers
     // -------------------------------------------------------------------------
-    private void replaceVoid(ClassLoader cl, String className, String methodName, Object... paramTypes) {
-        hookVoidSafe(cl, className, methodName, XC_MethodReplacement.DO_NOTHING, paramTypes);
+    private void hookProcessConfigFilter(ClassLoader cl, String className, String methodName, Object... paramTypes) {
+        hookSafe(cl, className, methodName, new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (getWhitelist().isEmpty() || param.args.length < 1 || param.args[0] == null) return;
+                Object cfg = param.args[0];
+                // Strip protected packages out of mKillingPackageMaps so other apps still get killed normally
+                try {
+                    Object mapsObj = XposedHelpers.callMethod(cfg, "getKillingPackageMaps");
+                    if (mapsObj instanceof ArrayMap) {
+                        ArrayMap<?, ?> map = (ArrayMap<?, ?>) mapsObj;
+                        for (int i = 0; i < map.size(); i++) {
+                            Object val = map.valueAt(i);
+                            if (val instanceof List) {
+                                List<?> list = (List<?>) val;
+                                Iterator<?> it = list.iterator();
+                                while (it.hasNext()) {
+                                    Object pkg = it.next();
+                                    if (pkg instanceof String && isProtectedPkg((String) pkg)) {
+                                        it.remove();
+                                        log("BLOCK " + shortName(className) + "#" + methodName + " pkg=" + pkg);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                // If single killing package matches, cancel the entire call
+                try {
+                    Object kp = XposedHelpers.callMethod(cfg, "getKillingPackage");
+                    if (kp instanceof String && isProtectedPkg((String) kp)) {
+                        log("BLOCK " + shortName(className) + "#" + methodName + " pkg=" + kp);
+                        param.setResult(null);
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }, paramTypes);
     }
 
-    private void replaceReturn(ClassLoader cl, String className, String methodName, Object value, Object... paramTypes) {
-        hookVoidSafe(cl, className, methodName, XC_MethodReplacement.returnConstant(value), paramTypes);
+    private void blockVoidForArg(ClassLoader cl, String className, String methodName, int argIndex, Object... paramTypes) {
+        blockReturnForArg(cl, className, methodName, argIndex, null, paramTypes);
     }
 
-    private void hookBefore(ClassLoader cl, String className, String methodName, XC_MethodHook callback, Object... paramTypes) {
-        hookVoidSafe(cl, className, methodName, callback, paramTypes);
+    private void blockReturnForArg(ClassLoader cl, String className, String methodName, int argIndex, Object returnVal, Object... paramTypes) {
+        hookSafe(cl, className, methodName, new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (param.args.length <= argIndex) return;
+                if (isProtectedObj(param.args[argIndex])) {
+                    log("BLOCK " + shortName(className) + "#" + methodName);
+                    param.setResult(returnVal);
+                }
+            }
+        }, paramTypes);
     }
 
-    private void hookAfter(ClassLoader cl, String className, String methodName, XC_MethodHook callback, Object... paramTypes) {
-        hookVoidSafe(cl, className, methodName, callback, paramTypes);
-    }
-
-    private void hookVoidSafe(ClassLoader cl, String className, String methodName, XC_MethodHook callback, Object... paramTypes) {
+    private void hookSafe(ClassLoader cl, String className, String methodName, XC_MethodHook callback, Object... paramTypes) {
         try {
             Class<?> clazz = XposedHelpers.findClassIfExists(className, cl);
             if (clazz == null) {
@@ -309,31 +491,6 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             skipCount++;
             log("SKIP error on " + className + "#" + methodName + ": " + t.getClass().getSimpleName() + ": " + t.getMessage());
-        }
-    }
-
-    private void setStaticFieldIfExists(ClassLoader cl, String className, String fieldName, Object value) {
-        try {
-            Class<?> clazz = XposedHelpers.findClassIfExists(className, cl);
-            if (clazz == null) {
-                skipCount++;
-                log("SKIP class missing for field: " + className + "." + fieldName);
-                return;
-            }
-            XposedHelpers.setStaticObjectField(clazz, fieldName, value);
-            okCount++;
-            log("OK field: " + shortName(className) + "." + fieldName + " = " + value);
-        } catch (Throwable t) {
-            skipCount++;
-            log("SKIP field error " + className + "." + fieldName + ": " + t.getMessage());
-        }
-    }
-
-    private void setFieldIfExists(Object target, String fieldName, Object value) {
-        if (target == null) return;
-        try {
-            XposedHelpers.setObjectField(target, fieldName, value);
-        } catch (Throwable ignored) {
         }
     }
 

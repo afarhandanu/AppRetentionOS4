@@ -1,22 +1,21 @@
 # AppRetentionOS4
 
-LSPosed module (`com.afarhandanu.appretentionos4`) built specifically for **HyperOS 4 (`OS4.0`) / Android 17 (`SDK 37`)**.
+Per-app whitelist LSPosed module (`com.afarhandanu.appretentionos4`) built specifically for **HyperOS 4 (`OS4.0`) / Android 17 (`SDK 37`)**.
 
-## Why this exists
-Original `AppRetentionHook` (`com.hchen.appretention`) hard-gates hooks to exact HyperOS 1/2 and SDK 35, and references the old `OomAdjuster` package path. Every class and method signature in `AppRetentionOS4` was verified directly against pulled HyperOS 4 DEX files (`services.jar`, `miui-services.jar`, `miui-framework.jar`, `PowerKeeper.apk`).
+## How it works (v1.1)
+1. Hooks **`android` (`system_server`)** and **`com.miui.powerkeeper`** — because those are the processes that actually freeze, compact, and kill apps.
+2. Includes a built-in **app picker UI** (`MainActivity`) backed by LSPosed's New `XSharedPreferences`.
+3. **Unselected apps are bypassed completely** (normal HyperOS 4 / Android 17 kill & freeze behavior, zero battery overhead).
+4. **Selected apps are protected** from:
+   - AOSP `cached_apps_freezer` (`CachedAppOptimizer`, `ProcessList.freezePackageCgroup`, `psc.OomAdjuster`)
+   - AOSP background kills & compaction (`ActivityManagerService`, `CachedAppOptimizer.compactApp`, `ProcessList`)
+   - HyperOS 4 cleaners (`MemoryFreezeStubImpl.isMemoryFreezeWhiteList`, `ProcessMemoryCleaner`, `ProcessPowerCleaner`, `SystemPressureController`, `MemoryStandardProcessControl`, `MiuiMemReclaimer`, `PreloadAppControllerImpl`)
+   - PowerKeeper (`miui.process.ProcessManager.kill`)
+5. Changes in the app picker take effect within ~2 seconds (**no reboot needed** after initial enable).
 
-## Key Features
-- Disables **AOSP `cached_apps_freezer`** (`CachedAppOptimizer`, `ActivityManagerService`, `ProcessList`, `psc.OomAdjuster`) — fixes background app freeze/relog issues.
-- Disables **HyperOS 4 background cleaners** (`MemoryFreezeStubImpl`, `ProcessMemoryCleaner`, `ProcessPowerCleaner`, `ProcessKillerIdler`, `SystemPressureController`, `MemoryStandardProcessControl`, `MiuiMemoryService`, `MiuiMemReclaimer`, `GameMemoryReclaimer`, `GameMemoryCleanerDeprecated`, `PreloadAppControllerImpl`, `SmartCpuPolicyManager`, `ExtendMImpl`, `SystemServerImpl`).
-- Sets `PressureStateSettings.PROCESS_CLEANER_ENABLED = false`.
-- Hooks `miui.process.ProcessManager.kill` inside `com.miui.powerkeeper`.
-- Every hook uses **if-exists** lookup + `try/catch` with `[AppRetentionOS4]` logging in LSPosed logs.
-
-## Scope in LSPosed
-- `android` (System Framework / `system_server`)
-- `com.miui.powerkeeper` (Battery & Performance)
-
-## Usage
-1. Download `AppRetentionOS4-v1.0.apk` from Releases (or Actions artifacts).
-2. Install the APK, enable the module in LSPosed, check **System Framework** (`android`) and **PowerKeeper** (`com.miui.powerkeeper`), then reboot.
-3. Check LSPosed Logs and filter by `[AppRetentionOS4]` to verify which hooks attached (`OK:`) or skipped (`SKIP:`).
+## Setup
+1. Install `AppRetentionOS4-v1.1.apk`.
+2. Open **LSPosed** → enable **AppRetentionOS4** → check **System Framework** (`android`) and **PowerKeeper** (`com.miui.powerkeeper`).
+3. Reboot once.
+4. Open the **AppRetentionOS4** app icon → search & check the app(s) you want to protect (e.g. XXL Woofia).
+5. Check LSPosed Logs filtered by `[AppRetentionOS4]` to verify `OK:` hooks and `BLOCK` events.

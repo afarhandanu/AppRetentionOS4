@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">AppRetentionOS4</string>
-    <string name="xposed_description">Anti-kill &amp; AOSP cached freezer disabler for HyperOS 4 (OS4.0 / Android 17 SDK 37). All hooks verified against OS4 DEX and guarded with if-exists.</string>
+    <string name="xposed_description">Per-app anti-kill &amp; AOSP cached freezer disabler for HyperOS 4 (OS4.0 / Android 17 SDK 37). Hooks system_server &amp; PowerKeeper; pick apps to protect inside the app UI.</string>
 </resources>

@@ -39,10 +39,10 @@ jobs:
           name: AppRetentionOS4
           path: dist/AppRetentionOS4-v*.apk
 
-      - name: Create/update v1.0 release
+      - name: Create/update v1.1 release
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0
-          name: AppRetentionOS4 v1.0
+          tag_name: v1.1
+          name: AppRetentionOS4 v1.1
           files: dist/AppRetentionOS4-v*.apk
