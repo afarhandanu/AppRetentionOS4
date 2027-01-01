@@ -19,13 +19,13 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
 
 /**
- * AppRetentionOS4 v1.1 — Per-app whitelist anti-kill & AOSP cached-app freezer
- * disabler for HyperOS 4 (OS4.0) / Android 17 (SDK 37).
+ * AppRetentionOS4 v1.2 — Per-app whitelist anti-kill, LMKD OOM-adj pinner,
+ * UMMS/OneKeyClean blocker & AOSP cached-app freezer disabler for
+ * HyperOS 4 (OS4.0) / Android 17 (SDK 37).
  *
  * Hooks system_server ("android") and PowerKeeper ("com.miui.powerkeeper"),
- * but ONLY blocks freeze/kill/compaction for packages selected in the
- * AppRetentionOS4 UI (via LSPosed XSharedPreferences). All unselected apps
- * are bypassed completely.
+ * but ONLY protects packages selected in the AppRetentionOS4 UI (via LSPosed
+ * XSharedPreferences). All unselected apps are bypassed completely.
  */
 public class MainHook implements IXposedHookLoadPackage {
 
@@ -34,6 +34,7 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final String PREFS_NAME = "whitelist";
     private static final String KEY_PACKAGES = "packages";
     private static final long RELOAD_TTL_MS = 2000L;
+    private static final int PROTECTED_OOM_ADJ = -800; // PERSISTENT_PROC_ADJ (LMKD never kills)
 
     private static XSharedPreferences xPrefs;
     private static volatile long lastReloadMs = 0L;
@@ -41,6 +42,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
     // Runtime map of UIDs belonging to whitelisted packages (populated as hooks see them)
     private static final Set<Integer> protectedUids = ConcurrentHashMap.newKeySet();
+    private static final Set<Integer> loggedClampedPids = ConcurrentHashMap.newKeySet();
 
     private static int okCount = 0;
     private static int skipCount = 0;
@@ -94,6 +96,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 if (!cachedWhitelist.isEmpty()) {
                     cachedWhitelist = Collections.emptySet();
                     protectedUids.clear();
+                    loggedClampedPids.clear();
                     log("Whitelist cleared (bypassing all apps)");
                 }
             } else {
@@ -101,6 +104,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 if (!copy.equals(cachedWhitelist)) {
                     cachedWhitelist = Collections.unmodifiableSet(copy);
                     protectedUids.clear();
+                    loggedClampedPids.clear();
                     log("Whitelist updated: " + cachedWhitelist);
                 }
             }
@@ -155,6 +159,15 @@ public class MainHook implements IXposedHookLoadPackage {
                     recordUidIfPresent(obj);
                     return true;
                 }
+            }
+        } catch (Throwable ignored) {}
+
+        // 3b. direct packageName field (AdjProcessList$ProcessEntry, etc.)
+        try {
+            Object p = XposedHelpers.getObjectField(obj, "packageName");
+            if (p instanceof String && isProtectedPkg((String) p)) {
+                recordUidIfPresent(obj);
+                return true;
             }
         } catch (Throwable ignored) {}
 
@@ -268,8 +281,32 @@ public class MainHook implements IXposedHookLoadPackage {
         blockVoidForArg(cl, ams, "killBackgroundProcesses", 0, String.class, int.class);
         blockVoidForArg(cl, ams, "killBackgroundProcesses", 0, String.class, int.class, String.class);
 
-        // 3. ProcessList
+        // 3. ProcessList — freeze cgroup, idle kills, AND pin LMKD oom_score_adj
         final String pl = "com.android.server.am.ProcessList";
+        XC_MethodHook oomAdjClampHook = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (param.args.length >= 3
+                        && param.args[0] instanceof Integer
+                        && param.args[1] instanceof Integer
+                        && param.args[2] instanceof Integer) {
+                    int pid = (Integer) param.args[0];
+                    int uid = (Integer) param.args[1];
+                    int amt = (Integer) param.args[2];
+                    if (isProtectedUid(uid) && amt > PROTECTED_OOM_ADJ && amt <= 1000) {
+                        param.args[2] = PROTECTED_OOM_ADJ;
+                        if (loggedClampedPids.add(pid)) {
+                            log("PIN ProcessList#setOomAdj pid=" + pid + " uid=" + uid
+                                    + " " + amt + " -> " + PROTECTED_OOM_ADJ);
+                        }
+                    }
+                }
+            }
+        };
+        hookSafe(cl, pl, "setOomAdj", oomAdjClampHook, int.class, int.class, int.class);
+        hookSafe(cl, pl, "setOomAdj", oomAdjClampHook, int.class, int.class, int.class, boolean.class);
+        hookSafe(cl, "com.android.server.ufw.am.UFwProcessList", "setOomAdj", oomAdjClampHook,
+                int.class, int.class, int.class);
         hookSafe(cl, pl, "freezePackageCgroup", new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
@@ -289,11 +326,38 @@ public class MainHook implements IXposedHookLoadPackage {
 
         // 4. OomAdjuster (Android 17 package: com.android.server.am.psc.*)
         final String oa = "com.android.server.am.psc.OomAdjuster";
+        // Record protected UID as soon as OomAdjuster touches the ProcessRecord (before setOomAdj)
+        hookSafe(cl, oa, "applyOomAdjLSP", new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (param.args.length >= 1) {
+                    isProtectedObj(param.args[0]);
+                }
+            }
+        }, "com.android.server.am.psc.ProcessRecordInternal", boolean.class);
         blockReturnForArg(cl, oa, "getFreezePolicy", 0, false,
                 "com.android.server.am.psc.ProcessRecordInternal");
         blockVoidForArg(cl, oa, "updateAppFreezeStateLSP", 0,
                 "com.android.server.am.psc.ProcessRecordInternal",
                 int.class, boolean.class, int.class, int.class);
+
+        // 4b. ProcessRecord#killLocked — final safety net for background/cleaner/UMMS/OneKeyClean kills
+        // Never blocks explicit user force-stop, swipe-remove, crash, ANR, or package install/uninstall.
+        hookSafe(cl, "com.android.server.am.ProcessRecord", "killLocked", new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (!isProtectedObj(param.thisObject)) return;
+                String reason = param.args.length > 0 && param.args[0] instanceof String
+                        ? (String) param.args[0] : "";
+                String desc = param.args.length > 1 && param.args[1] instanceof String
+                        ? (String) param.args[1] : "";
+                if (shouldBlockKillReason(reason, desc)) {
+                    log("BLOCK ProcessRecord#killLocked reason=" + reason + " desc=" + desc);
+                    param.setResult(null);
+                }
+            }
+        }, String.class, String.class, int.class, int.class,
+                "android.app.ApplicationExitInfo$AnrInfo", boolean.class, boolean.class);
     }
 
     // -------------------------------------------------------------------------
@@ -333,7 +397,7 @@ public class MainHook implements IXposedHookLoadPackage {
         blockReturnForArg(cl, ppc, "handleKillApp", 0, false, "miui.process.ProcessConfig");
         blockReturnForArg(cl, ppc, "powerKillProcess", 0, false, "miui.process.ProcessConfig");
         blockVoidForArg(cl, ppc, "handleThermalKillProc", 0, "miui.process.ProcessConfig");
-        hookProcessConfigFilter(cl, ppc, "handleKillAll", "miui.process.ProcessConfig", boolean.class);
+        hookProcessConfigFilter(cl, ppc, "handleKillAll", null, "miui.process.ProcessConfig", boolean.class);
 
         // 8. SystemPressureController
         final String spc = "com.android.server.am.SystemPressureController";
@@ -384,6 +448,89 @@ public class MainHook implements IXposedHookLoadPackage {
 
         // 11. PreloadAppControllerImpl
         blockReturnForArg(cl, "com.android.server.am.PreloadAppControllerImpl", "killPreloadApp", 0, 0, String.class);
+
+        // 12. HyperOS 4 UMMS (UnifiedMemoryManagementService / ProcessKillerForUMMS)
+        // Blocks umms_pressure & umms_selfcheck kills cleanly for whitelisted apps.
+        final String umms = "com.android.server.am.ProcessKillerForUMMS";
+        final String entryCls = "com.android.server.am.AdjProcessList$ProcessEntry";
+        final String prCls = "com.android.server.am.ProcessRecord";
+        hookSafe(cl, umms, "shouldSkipKill", new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if ((param.args.length > 0 && isProtectedObj(param.args[0]))
+                        || (param.args.length > 1 && isProtectedObj(param.args[1]))) {
+                    param.setResult(true);
+                }
+            }
+        }, entryCls, prCls, int.class);
+        blockReturnForArg(cl, umms, "shouldSkipBySystemCleanWhiteList", 0, true,
+                prCls, int.class, int.class);
+        hookSafe(cl, umms, "getCommonKillSkipReason", new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if ((param.args.length > 0 && isProtectedObj(param.args[0]))
+                        || (param.args.length > 1 && isProtectedObj(param.args[1]))) {
+                    param.setResult("appretention_whitelist");
+                }
+            }
+        }, entryCls, prCls, int.class);
+        hookSafe(cl, umms, "dispatchKill", new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if ((param.args.length > 0 && isProtectedObj(param.args[0]))
+                        || (param.args.length > 1 && isProtectedObj(param.args[1]))) {
+                    log("BLOCK ProcessKillerForUMMS#dispatchKill");
+                    param.setResult(false);
+                }
+            }
+        }, entryCls, prCls, String.class, Runnable.class);
+        blockReturnForArg(cl, umms, "dispatchComponentGroupKills", 0, false,
+                entryCls, int.class, String.class, int.class);
+
+        // 13. ProcessPolicy — report whitelisted apps as locked & system-clean whitelisted
+        final String pp = "com.android.server.am.ProcessPolicy";
+        blockReturnForArgQuiet(cl, pp, "isLockedApplication", 0, true, String.class, int.class);
+        blockReturnForArgQuiet(cl, pp, "isLockedApplicationForUserId", 0, true, String.class, int.class);
+        blockReturnForArgQuiet(cl, pp, "isInSystemCleanWhiteList", 0, true, String.class);
+        blockReturnForArgQuiet(cl, pp, "isInAppProtectList", 0, true, String.class);
+        blockReturnForArgQuiet(cl, pp, "isInProcessStaticWhiteList", 0, true, String.class);
+        blockReturnForArgQuiet(cl, pp, "isInSecretlyProtectList", 0, true, String.class);
+
+        // 14. ProcessManagerService — OneKeyClean & ProcessManager whitelist/filter
+        final String pms = "com.android.server.am.ProcessManagerService";
+        blockReturnForArgQuiet(cl, pms, "isInWhiteList", 0, true, prCls, int.class, int.class);
+        blockReturnForArgQuiet(cl, pms, "isForceStopEnable", 0, false, prCls, int.class);
+        blockReturnForArgQuiet(cl, pms, "isTrimMemoryEnable", 0, false, String.class);
+        hookProcessConfigFilter(cl, pms, "kill", false, "miui.process.ProcessConfig");
+        hookProcessConfigFilter(cl, pms, "killAllBackgroundExceptLocked", false, "miui.process.ProcessConfig");
+
+        // 15. ProcessCleanerBase — base cleaner used by OneKeyClean / Memory / Power cleaners
+        final String pcb = "com.android.server.am.ProcessCleanerBase";
+        blockReturnForArgQuiet(cl, pcb, "isInWhiteListLock", 0, true, prCls, int.class, int.class, pms);
+        blockReturnForArgQuiet(cl, pcb, "isForceStopEnable", 0, false, prCls, int.class, pms);
+        blockReturnForArgQuiet(cl, pcb, "isTrimMemoryEnable", 0, false, String.class, pms);
+        blockVoidForArg(cl, pcb, "killApplicationLock", 0, prCls, String.class);
+        blockVoidForArg(cl, pcb, "killApplicationLock", 0, prCls, String.class, int.class);
+        blockVoidForArg(cl, pcb, "killBackgroundApplication", 0, prCls, String.class);
+        blockVoidForArg(cl, pcb, "killOnce", 0,
+                prCls, int.class, String.class, boolean.class, pms, String.class,
+                "android.os.Handler", "android.content.Context");
+        blockVoidForArg(cl, pcb, "killOnce", 0,
+                prCls, String.class, int.class, "android.os.Handler", "android.content.Context");
+        blockVoidForArg(cl, pcb, "forceStopPackage", 0, String.class, int.class, String.class);
+        blockVoidForArg(cl, pcb, "tryToForceStopPackage", 0, String.class, int.class, String.class);
+        blockVoidForArg(cl, pcb, "trimMemory", 0, prCls);
+        blockVoidForArg(cl, pcb, "scheduleTrimMemory", 0, prCls, int.class);
+
+        // 16. ProcessKiller
+        final String pk = "com.android.server.am.ProcessKiller";
+        blockReturnForArg(cl, pk, "killApplication", 0, false, prCls, String.class, boolean.class);
+        blockVoidForArg(cl, pk, "killBackgroundApplication", 0, prCls, String.class);
+        blockVoidForArg(cl, pk, "killLocked", 0, prCls, String.class);
+        blockVoidForArg(cl, pk, "forceStopPackage", 0, String.class, int.class, String.class);
+        blockVoidForArg(cl, pk, "forceStopPackage", 0, prCls, String.class, boolean.class);
+        blockVoidForArg(cl, pk, "trimMemory", 0, prCls, boolean.class);
+        blockVoidForArg(cl, pk, "scheduleTrimMemory", 0, prCls, int.class);
     }
 
     // -------------------------------------------------------------------------
@@ -396,7 +543,24 @@ public class MainHook implements IXposedHookLoadPackage {
     // -------------------------------------------------------------------------
     // Safe if-exists hook helpers
     // -------------------------------------------------------------------------
-    private void hookProcessConfigFilter(ClassLoader cl, String className, String methodName, Object... paramTypes) {
+    private static boolean shouldBlockKillReason(String reason, String desc) {
+        String s = ((reason != null ? reason : "") + " " + (desc != null ? desc : "")).toLowerCase();
+        // Never block explicit user / lifecycle / crash kills
+        if (s.contains("user") || s.contains("remove task") || s.contains("crash")
+                || s.contains("anr") || s.contains("uninstall") || s.contains("install")
+                || s.contains("update") || s.contains("permission") || s.contains("clear data")
+                || s.contains("force-stop") || s.contains("force stop")) {
+            return false;
+        }
+        return s.contains("onekeyclean") || s.contains("umms") || s.contains("cached")
+                || s.contains("empty") || s.contains("excessive") || s.contains("memory")
+                || s.contains("reclaim") || s.contains("pressure") || s.contains("powerkeeper")
+                || s.contains("spc") || s.contains("trim") || s.contains("clean")
+                || s.contains("idle") || s.contains("frozen") || s.contains("bg_");
+    }
+
+    private void hookProcessConfigFilter(ClassLoader cl, String className, String methodName,
+            Object cancelResult, Object... paramTypes) {
         hookSafe(cl, className, methodName, new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
@@ -428,7 +592,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     Object kp = XposedHelpers.callMethod(cfg, "getKillingPackage");
                     if (kp instanceof String && isProtectedPkg((String) kp)) {
                         log("BLOCK " + shortName(className) + "#" + methodName + " pkg=" + kp);
-                        param.setResult(null);
+                        param.setResult(cancelResult);
                     }
                 } catch (Throwable ignored) {}
             }
@@ -437,6 +601,18 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private void blockVoidForArg(ClassLoader cl, String className, String methodName, int argIndex, Object... paramTypes) {
         blockReturnForArg(cl, className, methodName, argIndex, null, paramTypes);
+    }
+
+    private void blockReturnForArgQuiet(ClassLoader cl, String className, String methodName, int argIndex, Object returnVal, Object... paramTypes) {
+        hookSafe(cl, className, methodName, new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (param.args.length <= argIndex) return;
+                if (isProtectedObj(param.args[argIndex])) {
+                    param.setResult(returnVal);
+                }
+            }
+        }, paramTypes);
     }
 
     private void blockReturnForArg(ClassLoader cl, String className, String methodName, int argIndex, Object returnVal, Object... paramTypes) {

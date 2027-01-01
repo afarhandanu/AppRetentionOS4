@@ -9,20 +9,23 @@ APP="$ROOT/app"
 LIBS="$ROOT/libs"
 OUT="$ROOT/dist"
 BUILD="$ROOT/build"
-VERSION="1.1"
+VERSION="1.2"
 APK_NAME="AppRetentionOS4-v${VERSION}.apk"
 
 rm -rf "$BUILD"
 mkdir -p "$OUT" "$LIBS" "$BUILD/classes" "$BUILD/compiled" "$BUILD/gen"
 
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+if [ -z "$SDK" ] && [ -d "/opt/homebrew/share/android-commandlinetools" ]; then
+  SDK="/opt/homebrew/share/android-commandlinetools"
+fi
 if [ -z "$SDK" ]; then
   echo "ANDROID_HOME / ANDROID_SDK_ROOT is not set" >&2
   exit 1
 fi
 
-BUILD_TOOLS="$SDK/build-tools/34.0.0"
-ANDROID_JAR="$SDK/platforms/android-34/android.jar"
+BUILD_TOOLS=$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -n 1)
+ANDROID_JAR=$(ls "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -n 1)
 AAPT2="$BUILD_TOOLS/aapt2"
 D8="$BUILD_TOOLS/d8"
 ZIPALIGN="$BUILD_TOOLS/zipalign"
@@ -54,7 +57,7 @@ echo "== aapt2 link =="
   --java "$BUILD/gen" \
   --min-sdk-version 26 \
   --target-sdk-version 34 \
-  --version-code 2 \
+  --version-code 3 \
   --version-name "$VERSION" \
   "$BUILD/compiled/res.zip"
 
