@@ -82,13 +82,15 @@ echo "== zipalign =="
 "$ZIPALIGN" -f -p 4 "$BUILD/with-dex.apk" "$BUILD/aligned.apk"
 
 echo "== debug keystore =="
-KEYSTORE="$BUILD/debug.keystore"
-keytool -genkeypair -v \
-  -keystore "$KEYSTORE" \
-  -storepass android -keypass android \
-  -alias androiddebugkey \
-  -keyalg RSA -keysize 2048 -validity 10000 \
-  -dname "CN=AppRetentionOS4,O=Android,C=US"
+KEYSTORE="$ROOT/debug.keystore"
+if [ ! -f "$KEYSTORE" ]; then
+  keytool -genkeypair -v \
+    -keystore "$KEYSTORE" \
+    -storepass android -keypass android \
+    -alias androiddebugkey \
+    -keyalg RSA -keysize 2048 -validity 10000 \
+    -dname "CN=AppRetentionOS4,O=Android,C=US"
+fi
 
 echo "== apksigner sign =="
 "$APKSIGNER" sign \
